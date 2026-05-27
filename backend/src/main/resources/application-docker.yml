@@ -1,0 +1,72 @@
+server:
+  port: 8088
+
+spring:
+  datasource:
+    url: jdbc:mysql://wms-mysql:3306/hadoop_warehouse?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: root
+    password: root
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  sql:
+    init:
+      mode: always
+      encoding: UTF-8
+  jackson:
+    date-format: yyyy-MM-dd HH:mm:ss
+    time-zone: Asia/Shanghai
+  servlet:
+    multipart:
+      max-file-size: 50MB
+      max-request-size: 50MB
+  kafka:
+    bootstrap-servers: wms-kafka:9092
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      retries: 3
+      properties:
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+    consumer:
+      group-id: warehouse-group
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      auto-offset-reset: earliest
+    listener:
+      missing-topics-fatal: false
+    admin:
+      fail-fast: false
+
+mybatis-plus:
+  mapper-locations: classpath:mapper/**/*.xml
+  type-aliases-package: com.warehouse.entity
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      id-type: auto
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+jwt:
+  secret: HadoopWarehouseManagementSystemSecretKey2024ForJWTTokenGeneration
+  expiration: 86400000
+
+hbase:
+  zookeeper:
+    quorum: wms-hbase
+    port: 2181
+  master: wms-hbase:16000
+
+hadoop:
+  hdfs:
+    uri: hdfs://namenode:9000
+    user: hadoop
+
+logging:
+  level:
+    com.warehouse: info
+    org.apache.hadoop: warn
+    org.apache.hbase: warn
+    org.apache.kafka: warn

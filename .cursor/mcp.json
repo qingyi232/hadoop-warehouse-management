@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "青云小店": {
+      "command": "node",
+      "args": [
+        "c:\\Users\\Administrator\\.cursor\\extensions\\local.qingyun-xiaodian-1.4.0\\dist\\mcp-server.mjs"
+      ],
+      "env": {
+        "MESSENGER_DATA_DIR": "C:\\Users\\Administrator\\.qingyun-xiaodian\\c74b89b19bc3",
+        "WORKSPACE_NAME": "基于hadoop的仓库管理系统"
+      }
+    },
+    "小文ai小铺": {
+      "command": "node",
+      "args": [
+        "c:\\Users\\Administrator\\.cursor\\extensions\\local.xw-cursor-message-2.5.3\\dist\\mcp-server.mjs"
+      ],
+      "env": {
+        "MESSENGER_DATA_DIR": "C:\\Users\\Administrator\\.moyu-message\\c74b89b19bc3"
+      }
+    }
+  }
+}

@@ -1,0 +1,204 @@
+===== 第五章 系统实现 —— 各小节核心代码 =====
+
+
+
+===== 5.2.1 入库业务实现 =====
+文件: InboundService.java — putOnShelf() 上架入库核心逻辑
+
+Inventory inventory = new Inventory();
+inventory.setWarehouseId(order.getWarehouseId());
+inventory.setLocationId(locationId);
+inventory.setProductId(item.getProductId());
+inventory.setBatchNo(item.getBatchNo());
+inventory.setQuantity(item.getActualQuantity());
+inventory.setUnitPrice(item.getUnitPrice());
+inventoryMapper.insert(inventory);
+hBaseInventoryService.syncInventory(inventory);
+kafkaProducerService.sendInboundEvent(order.getOrderNo(), order.getWarehouseId(),
+        item.getProductId(), item.getBatchNo(), item.getActualQuantity(), order.getOperator());
+
+
+===== 5.2.2 出库业务实现 =====
+文件: OutboundService.java — confirmOutbound() FIFO库存扣减核心逻辑
+
+List<Inventory> inventories = inventoryMapper.selectList(
+        new LambdaQueryWrapper<Inventory>()
+                .eq(Inventory::getProductId, item.getProductId())
+                .eq(Inventory::getWarehouseId, order.getWarehouseId())
+                .gt(Inventory::getQuantity, 0)
+                .orderByAsc(Inventory::getCreateTime));
+for (Inventory inv : inventories) {
+    if (remaining <= 0) break;
+    int deduct = Math.min(remaining, inv.getQuantity());
+    int result = inventoryMapper.deductQuantity(inv.getId(), deduct);
+    if (result > 0) remaining -= deduct;
+}
+
+
+===== 5.2.3 HBase库存同步实现 =====
+文件: HBaseInventoryService.java — syncInventory() 写入HBase
+
+String rowKey = buildRowKey(inventory.getWarehouseId(), inventory.getProductId(), inventory.getBatchNo());
+try (Table table = hbaseConnection.getTable(TABLE_NAME)) {
+    Put put = new Put(Bytes.toBytes(rowKey));
+    put.addColumn(CF_INFO, COL_WAREHOUSE_ID, Bytes.toBytes(inventory.getWarehouseId().toString()));
+    put.addColumn(CF_INFO, COL_PRODUCT_ID, Bytes.toBytes(inventory.getProductId().toString()));
+    put.addColumn(CF_INFO, COL_QUANTITY, Bytes.toBytes(inventory.getQuantity().toString()));
+    put.addColumn(CF_INFO, COL_UNIT_PRICE, Bytes.toBytes(inventory.getUnitPrice().toString()));
+    put.addColumn(CF_INFO, COL_UPDATE_TIME, Bytes.toBytes(LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME)));
+    table.put(put);
+}
+
+
+===== 5.2.4 JWT认证实现 =====
+文件: JwtUtils.java — generateToken() 生成令牌
+
+public String generateToken(String username, String role) {
+    return Jwts.builder()
+            .setSubject(username)
+            .claim("role", role)
+            .setIssuedAt(new Date())
+            .setExpiration(new Date(System.currentTimeMillis() + expiration))
+            .signWith(key, SignatureAlgorithm.HS256)
+            .compact();
+}
+
+
+===== 5.2.5 Kafka消息服务实现 =====
+文件: KafkaProducerService.java — sendEvent() 发送事件消息
+
+private void sendEvent(String topic, String key, Map<String, Object> data) {
+    try {
+        String json = objectMapper.writeValueAsString(data);
+        kafkaTemplate.send(topic, key, json);
+        log.debug("Kafka消息发送成功: topic={}, key={}", topic, key);
+    } catch (Exception e) {
+        log.error("Kafka消息发送失败: topic={}, key={}", topic, key, e);
+    }
+}
+
+
+===== 5.3.1 登录页面 =====
+文件: Login.jsx — onFinish() 登录提交逻辑
+
+const onFinish = async (values) => {
+    setLoading(true)
+    try {
+        const res = await authApi.login(values)
+        localStorage.setItem('token', res.data.token)
+        localStorage.setItem('userInfo', JSON.stringify({
+            username: res.data.username,
+            realName: res.data.realName,
+            role: res.data.role,
+        }))
+        message.success('登录成功')
+        navigate('/dashboard')
+    } catch (err) { } finally { setLoading(false) }
+}
+
+
+===== 5.3.2 数据驾驶舱 =====
+文件: Dashboard.jsx — fetchData() 并发请求三个接口
+
+const fetchData = async () => {
+    setLoading(true)
+    try {
+        const [overviewRes, trendsRes, topRes] = await Promise.all([
+            dashboardApi.getOverview(),
+            dashboardApi.getTrends(30),
+            dashboardApi.getTopInventory(),
+        ])
+        setOverview(overviewRes.data || {})
+        setTrends(trendsRes.data || {})
+        setTopInventory(topRes.data || [])
+    } catch (err) { console.error(err) }
+    finally { setLoading(false) }
+}
+
+
+===== 5.3.3 入库管理页面 =====
+文件: InboundService.java — createOrder() 创建入库单
+
+InboundOrder order = new InboundOrder();
+order.setOrderNo(generateOrderNo("IN"));
+order.setPurchaseOrderNo(dto.getPurchaseOrderNo());
+order.setWarehouseId(dto.getWarehouseId());
+order.setSupplier(dto.getSupplier());
+order.setStatus(0);
+order.setOperator(operator);
+inboundOrderMapper.insert(order);
+for (InboundOrderDTO.InboundItemDTO itemDTO : dto.getItems()) {
+    InboundOrderItem item = new InboundOrderItem();
+    item.setOrderId(order.getId());
+    item.setProductId(itemDTO.getProductId());
+    inboundOrderItemMapper.insert(item);
+}
+
+
+===== 5.3.4 系统布局与导航 =====
+文件: MainLayout.jsx — 菜单定义与路由导航
+
+const menuItems = [
+    { key: '/dashboard', icon: <DashboardOutlined />, label: '数据驾驶舱' },
+    { key: 'business', icon: <DatabaseOutlined />, label: '业务管理',
+      children: [
+          { key: '/inbound', icon: <ImportOutlined />, label: '入库管理' },
+          { key: '/outbound', icon: <ExportOutlined />, label: '出库管理' },
+          { key: '/inventory', icon: <DatabaseOutlined />, label: '库存查询' },
+          { key: '/stock-check', icon: <AuditOutlined />, label: '库存盘点' },
+      ]
+    },
+]
+
+
+===== 5.4.1 HBase集成 =====
+文件: HBaseConfig.java — hbaseConnection() 连接创建与容错
+
+@Bean
+public Connection hbaseConnection(org.apache.hadoop.conf.Configuration config) {
+    try {
+        Future<Connection> future = Executors.newSingleThreadExecutor()
+                .submit(() -> ConnectionFactory.createConnection(config));
+        connection = future.get(10, TimeUnit.SECONDS);
+        log.info("HBase连接创建成功");
+        initTables(connection);
+        return connection;
+    } catch (TimeoutException e) {
+        log.warn("HBase连接超时(10s)，将以无HBase模式运行");
+        return null;
+    }
+}
+
+
+===== 5.4.2 HDFS集成 =====
+文件: HdfsArchiveService.java — writeJsonToHdfs() 写入HDFS
+
+private void writeJsonToHdfs(String filePath, Object data) throws IOException {
+    Path path = new Path(filePath);
+    Path parent = path.getParent();
+    if (!fileSystem.exists(parent)) {
+        fileSystem.mkdirs(parent);
+    }
+    try (FSDataOutputStream out = fileSystem.create(path, true)) {
+        String json = objectMapper.writeValueAsString(data);
+        out.write(json.getBytes(StandardCharsets.UTF_8));
+    }
+}
+
+
+===== 5.4.3 Kafka集成 =====
+文件: KafkaConsumerService.java — consumeInbound() 消费入库消息
+
+@KafkaListener(topics = KafkaConfig.TOPIC_INBOUND, groupId = "warehouse-group")
+public void consumeInbound(String message) {
+    try {
+        JsonNode node = objectMapper.readTree(message);
+        String orderNo = node.get("orderNo").asText();
+        Long warehouseId = node.get("warehouseId").asLong();
+        Long productId = node.get("productId").asLong();
+        int quantity = node.get("quantity").asInt();
+        String operator = node.get("operator").asText();
+        hBaseFlowService.recordInboundFlow(orderNo, warehouseId, productId,
+                node.get("batchNo").asText(), quantity, operator);
+    } catch (Exception e) { log.error("消费失败", e); }
+}

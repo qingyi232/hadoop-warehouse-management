@@ -1,0 +1,834 @@
+========================================================================
+       基于Hadoop的仓库管理系统 —— 代码说明文档
+========================================================================
+
+目录
+────────────────────────────────────────
+  一、系统架构总览
+  二、技术栈说明
+  三、后端代码说明
+    3.1  项目启动入口
+    3.2  配置层（config）
+    3.3  安全认证（security）
+    3.4  API 控制器层（controller）
+    3.5  业务逻辑层（service）
+    3.6  数据访问层（mapper）
+    3.7  实体类（entity）
+    3.8  数据传输对象（dto）
+    3.9  公共模块（common）
+    3.10 AOP 切面（aspect）
+    3.11 数据库脚本
+  四、前端代码说明
+    4.1  项目入口与路由
+    4.2  主布局
+    4.3  页面组件
+    4.4  工具类
+  五、前后端交互流程
+  六、数据库表设计
+  七、Hadoop 大数据集成说明
+  八、Docker 容器化说明
+  九、API 接口列表
+────────────────────────────────────────
+
+
+========================================================================
+一、系统架构总览
+========================================================================
+
+本系统采用经典的前后端分离 + 大数据架构：
+
+  ┌─────────────────┐     HTTP/API      ┌──────────────────┐
+  │   前端（React）  │ ◄──────────────► │  后端（Spring Boot）│
+  │   端口: 3000     │                  │   端口: 8088       │
+  └─────────────────┘                   └──────────────────┘
+                                              │
+                              ┌────────────────┼────────────────┐
+                              ▼                ▼                ▼
+                        ┌──────────┐    ┌──────────┐    ┌──────────┐
+                        │  MySQL   │    │  Hadoop  │    │  Kafka   │
+                        │  (主存储) │    │  (HDFS+  │    │  (消息   │
+                        │  3306    │    │  HBase)  │    │  队列)   │
+                        └──────────┘    └──────────┘    └──────────┘
+
+数据流向：
+  1. 用户通过浏览器访问前端页面（React + Ant Design）
+  2. 前端通过 Axios 发送 HTTP 请求到后端 REST API
+  3. 后端进行业务处理，操作 MySQL 数据库
+  4. 同时通过 Kafka 发送事件消息，HBase 存储实时库存，HDFS 归档历史数据
+  5. 后端将处理结果返回给前端展示
+
+
+========================================================================
+二、技术栈说明
+========================================================================
+
+【后端技术栈】
+  ┌────────────────────────┬──────────────────────────────────────┐
+  │  技术                  │  说明                                 │
+  ├────────────────────────┼──────────────────────────────────────┤
+  │  Spring Boot 2.7.18    │  后端应用框架                         │
+  │  Spring Security       │  安全认证框架                         │
+  │  JWT (jjwt 0.11.5)     │  Token 认证机制                       │
+  │  MyBatis Plus 3.5.4    │  ORM 框架（简化数据库操作）           │
+  │  MySQL 8.0             │  关系型数据库                         │
+  │  Hadoop 3.3.6          │  分布式文件系统（HDFS）               │
+  │  HBase 2.4.17          │  分布式列式数据库                     │
+  │  Spring Kafka           │  Kafka 消息队列集成                   │
+  │  EasyExcel 3.3.3       │  Excel 导入导出                       │
+  │  Hutool 5.8.25         │  Java 工具库                          │
+  │  Lombok                │  简化 Java Bean 代码                  │
+  └────────────────────────┴──────────────────────────────────────┘
+
+【前端技术栈】
+  ┌────────────────────────┬──────────────────────────────────────┐
+  │  技术                  │  说明                                 │
+  ├────────────────────────┼──────────────────────────────────────┤
+  │  React 18              │  前端 UI 框架                         │
+  │  Ant Design 5          │  企业级 UI 组件库                     │
+  │  ECharts 5.5           │  数据可视化图表库                     │
+  │  React Router 6        │  前端路由管理                         │
+  │  Axios 1.6             │  HTTP 请求库                          │
+  │  Day.js                │  日期处理库                           │
+  │  Vite 5                │  前端构建工具                         │
+  └────────────────────────┴──────────────────────────────────────┘
+
+
+========================================================================
+三、后端代码说明
+========================================================================
+
+后端源码位于：backend/src/main/java/com/warehouse/
+
+------------------------------------------------------------------------
+3.1 项目启动入口
+------------------------------------------------------------------------
+
+文件：WarehouseApplication.java
+
+  这是 Spring Boot 应用的主入口类，使用 @SpringBootApplication 注解标记。
+  调用 SpringApplication.run() 方法启动整个应用。
+  应用启动后会：
+    (1) 自动扫描并注册所有 Bean（Controller、Service、Mapper 等）
+    (2) 执行 schema.sql 创建数据库表
+    (3) 运行 DataInitializer 创建默认用户和示例数据
+    (4) 启动 Tomcat 服务器监听 8088 端口
+
+------------------------------------------------------------------------
+3.2 配置层（config）
+------------------------------------------------------------------------
+
+文件：config/DataInitializer.java
+  功能：应用启动时的数据初始化器（实现 CommandLineRunner 接口）
+  职责：
+    - 自动创建 3 个默认用户（admin、manager、operator）
+    - 检测 wms_warehouse 表是否为空，为空则加载 init-data.sql 初始化示例数据
+    - 修复用户真实姓名的中文编码问题
+  特点：幂等设计，重复启动不会产生重复数据
+
+文件：config/KafkaConfig.java
+  功能：Kafka 消息队列配置
+  职责：
+    - 定义 5 个 Kafka Topic 常量：
+      warehouse-inbound（入库事件）
+      warehouse-outbound（出库事件）
+      warehouse-inventory（库存变更事件）
+      warehouse-stockcheck（盘点事件）
+      warehouse-operation-log（操作日志）
+    - 使用 @Bean 注册 Topic，每个 Topic 3 个分区、1 个副本
+
+文件：config/HBaseConfig.java
+  功能：HBase 连接配置
+  职责：
+    - 读取 application.yml 中的 HBase ZooKeeper 地址和端口
+    - 创建 HBase Connection Bean（带超时和容错处理）
+    - 连接失败时返回 null，不影响应用启动
+
+文件：config/HdfsConfig.java
+  功能：Hadoop HDFS 连接配置
+  职责：
+    - 读取 application.yml 中的 HDFS URI 和用户名
+    - 创建 Hadoop FileSystem Bean
+    - 连接失败时做容错处理
+
+文件：config/MybatisPlusConfig.java
+  功能：MyBatis Plus 配置
+  职责：配置分页插件（PaginationInnerInterceptor）
+
+文件：config/CorsConfig.java
+  功能：跨域资源共享（CORS）配置
+  职责：允许前端跨域访问后端 API
+
+------------------------------------------------------------------------
+3.3 安全认证（security）
+------------------------------------------------------------------------
+
+文件：security/SecurityConfig.java
+  功能：Spring Security 安全配置
+  职责：
+    - 配置 URL 访问权限（/api/auth/** 免认证，其他需要认证）
+    - 禁用 CSRF（前后端分离不需要）
+    - 使用无状态 Session 策略（因为用 JWT）
+    - 注册 JWT 过滤器
+
+文件：security/JwtUtils.java
+  功能：JWT 工具类
+  职责：
+    - 生成 JWT Token（包含用户名、角色等信息）
+    - 解析和验证 Token
+    - 从 Token 中提取用户信息
+  配置：密钥和过期时间在 application.yml 的 jwt 节中配置
+
+文件：security/JwtAuthenticationFilter.java
+  功能：JWT 认证过滤器
+  职责：
+    - 拦截每个 HTTP 请求
+    - 从请求头 Authorization 中提取 Bearer Token
+    - 验证 Token 有效性
+    - 将认证信息设置到 Spring Security 上下文中
+
+文件：security/UserDetailsServiceImpl.java
+  功能：用户详情服务实现
+  职责：根据用户名从数据库查询用户信息，供 Spring Security 使用
+
+------------------------------------------------------------------------
+3.4 API 控制器层（controller）
+------------------------------------------------------------------------
+
+所有控制器都在 controller/ 目录下，提供 RESTful API：
+
+文件：controller/AuthController.java
+  路径：/api/auth
+  功能：用户认证
+  接口：
+    POST /api/auth/login    ——  用户登录，返回 JWT Token
+    GET  /api/auth/info     ——  获取当前登录用户信息
+
+文件：controller/DashboardController.java
+  路径：/api/dashboard
+  功能：数据驾驶舱
+  接口：
+    GET /api/dashboard/overview    ——  获取总览数据（仓库数、商品数等统计）
+    GET /api/dashboard/trend       ——  获取近30天出入库趋势数据
+    GET /api/dashboard/category    ——  获取库存分类统计
+    GET /api/dashboard/alerts      ——  获取库存预警列表
+
+文件：controller/InboundController.java
+  路径：/api/inbound
+  功能：入库管理
+  接口：
+    GET    /api/inbound/page        ——  分页查询入库单列表
+    GET    /api/inbound/{id}        ——  查询入库单详情
+    POST   /api/inbound             ——  新建入库单
+    PUT    /api/inbound/{id}/approve ——  审核入库单
+    PUT    /api/inbound/{id}/receive ——  确认收货
+    PUT    /api/inbound/{id}/cancel  ——  取消入库单
+
+文件：controller/OutboundController.java
+  路径：/api/outbound
+  功能：出库管理
+  接口：
+    GET    /api/outbound/page       ——  分页查询出库单列表
+    GET    /api/outbound/{id}       ——  查询出库单详情
+    POST   /api/outbound            ——  新建出库单
+    PUT    /api/outbound/{id}/approve ——  审核出库单
+    PUT    /api/outbound/{id}/pick   ——  拣货确认
+    PUT    /api/outbound/{id}/cancel ——  取消出库单
+
+文件：controller/InventoryController.java
+  路径：/api/inventory
+  功能：库存管理
+  接口：
+    GET /api/inventory/page         ——  分页查询库存列表
+    GET /api/inventory/alerts       ——  库存预警查询
+    GET /api/inventory/summary      ——  库存汇总统计
+
+文件：controller/StockCheckController.java
+  路径：/api/stockcheck
+  功能：盘点管理
+  接口：
+    GET    /api/stockcheck/page     ——  分页查询盘点单列表
+    GET    /api/stockcheck/{id}     ——  查询盘点单详情
+    POST   /api/stockcheck          ——  新建盘点单
+    PUT    /api/stockcheck/{id}/submit  ——  提交盘点结果
+    PUT    /api/stockcheck/{id}/approve ——  审核盘点单
+
+文件：controller/ProductController.java
+  路径：/api/product
+  功能：商品管理
+  接口：
+    GET    /api/product/page        ——  分页查询商品列表
+    GET    /api/product/list        ——  查询所有商品（下拉选择用）
+    GET    /api/product/{id}        ——  查询商品详情
+    POST   /api/product             ——  新建商品
+    PUT    /api/product/{id}        ——  修改商品
+    DELETE /api/product/{id}        ——  删除商品
+
+文件：controller/WarehouseController.java
+  路径：/api/warehouse
+  功能：仓库管理
+  接口：
+    GET    /api/warehouse/page      ——  分页查询仓库列表
+    GET    /api/warehouse/list      ——  查询所有仓库（下拉选择用）
+    GET    /api/warehouse/{id}      ——  查询仓库详情
+    POST   /api/warehouse           ——  新建仓库
+    PUT    /api/warehouse/{id}      ——  修改仓库
+    DELETE /api/warehouse/{id}      ——  删除仓库
+    GET    /api/warehouse/{id}/locations  ——  查询仓库下的库位
+
+文件：controller/UserController.java（路径下同理推导）
+  路径：/api/user
+  功能：用户管理
+  接口：用户 CRUD、重置密码、启用/禁用
+
+文件：controller/HadoopController.java
+  路径：/api/hadoop
+  功能：Hadoop 大数据管理
+  接口：
+    GET /api/hadoop/status          ——  获取集群状态（HDFS/HBase/Kafka 连接信息）
+    GET /api/hadoop/hbase/inventory ——  HBase 实时库存查询
+    GET /api/hadoop/hbase/flows     ——  HBase 操作流水查询
+    POST /api/hadoop/hdfs/archive   ——  HDFS 数据归档
+
+文件：controller/ReportController.java
+  路径：/api/report
+  功能：报表管理
+  接口：
+    GET /api/report/inventory-summary  ——  库存汇总报表
+    GET /api/report/inbound-stats      ——  入库统计报表
+    GET /api/report/outbound-stats     ——  出库统计报表
+
+------------------------------------------------------------------------
+3.5 业务逻辑层（service）
+------------------------------------------------------------------------
+
+每个 Service 类对应一个业务模块，处理核心业务逻辑：
+
+  AuthService.java          ——  认证逻辑（登录验证、Token 生成）
+  DashboardService.java     ——  驾驶舱数据聚合（从多个表统计数据）
+  InboundService.java       ——  入库业务（创建入库单、审核、收货确认、库存更新）
+  OutboundService.java      ——  出库业务（创建出库单、审核、拣货、库存扣减）
+  InventoryService.java     ——  库存查询和预警判断
+  StockCheckService.java    ——  盘点业务（创建盘点单、录入实盘数据、差异处理）
+  ProductService.java       ——  商品 CRUD
+  WarehouseService.java     ——  仓库和库位 CRUD
+  UserService.java          ——  用户管理
+  ReportService.java        ——  报表数据统计
+
+  HBaseInventoryService.java  ——  HBase 实时库存读写
+  HBaseFlowService.java       ——  HBase 操作流水读写
+  HdfsArchiveService.java     ——  HDFS 数据归档
+  KafkaProducerService.java   ——  Kafka 消息生产者（发送业务事件）
+  KafkaConsumerService.java   ——  Kafka 消息消费者（接收并处理事件）
+
+关键业务流程说明：
+
+  【入库流程】
+  创建入库单(status=0) → 审核通过(status=1) → 收货确认(status=3) → 更新库存
+
+  【出库流程】
+  创建出库单(status=0) → 审核通过(status=1) → 拣货确认(status=3) → 扣减库存
+
+  【盘点流程】
+  创建盘点单(status=0) → 录入实盘数据(status=1) → 提交审核(status=2) → 审核确认(status=3)
+
+------------------------------------------------------------------------
+3.6 数据访问层（mapper）
+------------------------------------------------------------------------
+
+每个 Mapper 接口继承 MyBatis Plus 的 BaseMapper<T>，自动获得基础 CRUD 能力：
+  - selectById / selectList / selectPage
+  - insert / updateById / deleteById
+  - 条件构造器（LambdaQueryWrapper）进行复杂查询
+
+文件列表：
+  UserMapper.java, WarehouseMapper.java, LocationMapper.java,
+  ProductMapper.java, InventoryMapper.java,
+  InboundOrderMapper.java, InboundOrderItemMapper.java,
+  OutboundOrderMapper.java, OutboundOrderItemMapper.java,
+  StockCheckMapper.java, StockCheckItemMapper.java,
+  OperationLogMapper.java
+
+------------------------------------------------------------------------
+3.7 实体类（entity）
+------------------------------------------------------------------------
+
+每个实体类对应一张数据库表，使用 MyBatis Plus 注解：
+  @TableName  —— 指定表名
+  @TableId    —— 指定主键
+  @TableField —— 指定字段映射
+  @TableLogic —— 指定逻辑删除字段
+
+文件列表及对应表：
+  User.java              → sys_user（用户表）
+  Warehouse.java         → wms_warehouse（仓库表）
+  Location.java          → wms_location（库位表）
+  Product.java           → wms_product（商品表）
+  Inventory.java         → wms_inventory（库存表）
+  InboundOrder.java      → wms_inbound_order（入库单表）
+  InboundOrderItem.java  → wms_inbound_order_item（入库明细表）
+  OutboundOrder.java     → wms_outbound_order（出库单表）
+  OutboundOrderItem.java → wms_outbound_order_item（出库明细表）
+  StockCheck.java        → wms_stock_check（盘点单表）
+  StockCheckItem.java    → wms_stock_check_item（盘点明细表）
+  OperationLog.java      → sys_operation_log（操作日志表）
+
+------------------------------------------------------------------------
+3.8 数据传输对象（dto）
+------------------------------------------------------------------------
+
+  LoginRequest.java    ——  登录请求（username + password）
+  LoginResponse.java   ——  登录响应（token + 用户信息）
+  InboundOrderDTO.java ——  入库单创建/更新请求
+  OutboundOrderDTO.java ——  出库单创建/更新请求
+  StockCheckDTO.java   ——  盘点单创建/更新请求
+
+------------------------------------------------------------------------
+3.9 公共模块（common）
+------------------------------------------------------------------------
+
+  Result.java              ——  统一响应格式封装
+    格式：{ code: 200, message: "操作成功", data: {...} }
+    静态方法：Result.success(data), Result.error(message)
+
+  PageResult.java          ——  分页结果封装
+    格式：{ records: [...], total: 100, current: 1, size: 10 }
+
+  BusinessException.java   ——  自定义业务异常
+
+  GlobalExceptionHandler.java  ——  全局异常处理器
+    使用 @RestControllerAdvice 统一捕获和处理异常
+
+------------------------------------------------------------------------
+3.10 AOP 切面（aspect）
+------------------------------------------------------------------------
+
+  OperationLogAspect.java  ——  操作日志切面
+    功能：自动记录 API 操作到 sys_operation_log 表
+    原理：使用 AOP 拦截 Controller 方法调用
+    记录内容：模块名、操作名、方法名、请求参数、操作结果、操作人、IP、耗时
+
+------------------------------------------------------------------------
+3.11 数据库脚本
+------------------------------------------------------------------------
+
+  schema.sql     ——  数据库表结构定义（DDL）
+    包含 11 张表的 CREATE TABLE IF NOT EXISTS 语句
+    Spring Boot 启动时自动执行
+
+  init-data.sql  ——  示例数据（DML）
+    包含完整的示例数据：
+      - 2 个仓库（华东主仓、华南分仓）
+      - 12 个库位
+      - 8 个商品（电子产品、办公用品、食品饮料等）
+      - 12 条库存记录
+      - 41 个入库单（近30天）+ 41条入库明细
+      - 35 个出库单（近30天）+ 35条出库明细
+      - 6 个盘点单 + 22条盘点明细
+      - 17 条操作日志
+    通过 DataInitializer 在首次启动时加载
+
+
+========================================================================
+四、前端代码说明
+========================================================================
+
+前端源码位于：frontend/src/
+
+------------------------------------------------------------------------
+4.1 项目入口与路由
+------------------------------------------------------------------------
+
+文件：main.jsx
+  功能：React 应用入口
+  职责：挂载 App 组件到 DOM 根节点
+
+文件：App.jsx
+  功能：应用路由配置
+  职责：
+    - 使用 react-router-dom 的 BrowserRouter 进行路由管理
+    - 定义所有页面路由：
+      /login               → Login.jsx
+      /                    → MainLayout.jsx（需要登录）
+        /dashboard         → Dashboard.jsx
+        /inbound           → InboundList.jsx
+        /inbound/create    → InboundCreate.jsx
+        /inbound/:id       → InboundDetail.jsx
+        /outbound          → OutboundList.jsx
+        /outbound/create   → OutboundCreate.jsx
+        /outbound/:id      → OutboundDetail.jsx
+        /inventory         → InventoryList.jsx
+        /stockcheck        → StockCheckList.jsx
+        /stockcheck/:id    → StockCheckDetail.jsx
+        /product           → ProductList.jsx
+        /warehouse         → WarehouseList.jsx
+        /location          → LocationList.jsx
+        /hadoop/status     → HadoopStatus.jsx
+        /hadoop/hbase      → HBaseFlows.jsx
+        /hadoop/report     → ReportPage.jsx
+        /user              → UserList.jsx
+
+文件：index.css
+  功能：全局样式
+
+------------------------------------------------------------------------
+4.2 主布局
+------------------------------------------------------------------------
+
+文件：layouts/MainLayout.jsx
+  功能：登录后的主页面布局
+  结构：
+    ┌─────────────────────────────────┐
+    │  Header（系统名称 + 用户信息） │
+    ├──────────┬──────────────────────┤
+    │  Sider   │  Content            │
+    │ （侧边栏 │  （页面内容区域）   │
+    │  导航菜   │                    │
+    │  单）     │                    │
+    └──────────┴──────────────────────┘
+
+  侧边栏菜单项：
+    - 数据驾驶舱
+    - 入库管理
+    - 出库管理
+    - 库存管理
+    - 盘点管理
+    - 基础数据（仓库管理/库位管理/商品管理）
+    - Hadoop 大数据（集群状态/HBase流水/数据报表）
+    - 系统管理（用户管理）
+
+  认证检查：自动检测 localStorage 中是否有 token，无则跳转登录页
+
+------------------------------------------------------------------------
+4.3 页面组件
+------------------------------------------------------------------------
+
+文件：pages/Login.jsx
+  功能：用户登录页面
+  交互：输入用户名密码 → 调用 /api/auth/login → 保存 token → 跳转首页
+  UI：居中卡片式登录表单，带有系统名称标题
+
+文件：pages/Dashboard.jsx
+  功能：数据驾驶舱
+  数据来源 API：
+    - /api/dashboard/overview   → 4 个统计卡片（仓库数/商品数/入库单/出库单）
+    - /api/dashboard/trend      → 折线图（近30天出入库趋势）
+    - /api/dashboard/category   → 饼图（库存分类分布）
+    - /api/dashboard/alerts     → 表格（库存预警列表）
+  UI 组件：Ant Design 统计卡片 + ECharts 图表
+
+文件：pages/inbound/InboundList.jsx
+  功能：入库单列表
+  数据来源：/api/inbound/page（分页查询）
+  功能：搜索、筛选、分页、新建入库单、查看详情
+
+文件：pages/inbound/InboundCreate.jsx
+  功能：新建入库单
+  数据来源：
+    - /api/warehouse/list   → 仓库下拉选择
+    - /api/product/list     → 商品下拉选择
+  提交：POST /api/inbound
+
+文件：pages/inbound/InboundDetail.jsx
+  功能：入库单详情
+  数据来源：/api/inbound/{id}
+  操作按钮：审核、收货确认、取消（根据状态显示不同按钮）
+
+文件：pages/outbound/OutboundList.jsx
+  功能：出库单列表
+  数据来源：/api/outbound/page
+
+文件：pages/outbound/OutboundCreate.jsx
+  功能：新建出库单
+
+文件：pages/outbound/OutboundDetail.jsx
+  功能：出库单详情
+  操作按钮：审核、拣货确认、取消
+
+文件：pages/inventory/InventoryList.jsx
+  功能：库存查询
+  数据来源：/api/inventory/page
+  特色：库存预警（低于安全库存的高亮显示）
+
+文件：pages/stockcheck/StockCheckList.jsx
+  功能：盘点单列表
+  数据来源：/api/stockcheck/page
+
+文件：pages/stockcheck/StockCheckDetail.jsx
+  功能：盘点单详情
+  数据来源：/api/stockcheck/{id}
+  操作：录入实盘数量、提交、审核
+
+文件：pages/base/ProductList.jsx
+  功能：商品管理
+  数据来源：/api/product/page
+  操作：CRUD（新增/编辑/删除）
+
+文件：pages/base/WarehouseList.jsx
+  功能：仓库管理
+  数据来源：/api/warehouse/page
+
+文件：pages/base/LocationList.jsx
+  功能：库位管理
+  数据来源：/api/warehouse/{id}/locations
+
+文件：pages/hadoop/HadoopStatus.jsx
+  功能：Hadoop 集群状态
+  数据来源：/api/hadoop/status
+  展示：HDFS、HBase、Kafka 的连接状态和详情
+
+文件：pages/hadoop/HBaseFlows.jsx
+  功能：HBase 操作流水
+  数据来源：/api/hadoop/hbase/flows
+
+文件：pages/hadoop/ReportPage.jsx
+  功能：数据报表
+  数据来源：
+    - /api/report/inventory-summary
+    - /api/report/inbound-stats
+    - /api/report/outbound-stats
+
+文件：pages/system/UserList.jsx
+  功能：用户管理
+  数据来源：/api/user/page
+  操作：CRUD + 重置密码 + 启用/禁用
+
+------------------------------------------------------------------------
+4.4 工具类
+------------------------------------------------------------------------
+
+文件：utils/request.js
+  功能：Axios 请求封装
+  职责：
+    - 创建 Axios 实例，baseURL 为 /api
+    - 请求拦截器：自动从 localStorage 获取 token 并添加到请求头
+    - 响应拦截器：统一处理错误（401 未授权时跳转登录页）
+
+文件：utils/api.js
+  功能：API 接口定义
+  职责：集中定义所有后端 API 调用方法，按模块分组：
+    authApi       ——  登录、获取用户信息
+    dashboardApi  ——  驾驶舱数据
+    inboundApi    ——  入库管理
+    outboundApi   ——  出库管理
+    inventoryApi  ——  库存管理
+    stockCheckApi ——  盘点管理
+    productApi    ——  商品管理
+    warehouseApi  ——  仓库管理
+    locationApi   ——  库位管理
+    hadoopApi     ——  Hadoop 状态
+    reportApi     ——  报表数据
+    userApi       ——  用户管理
+
+
+========================================================================
+五、前后端交互流程
+========================================================================
+
+1. 用户登录流程：
+   前端 Login.jsx → POST /api/auth/login → 后端 AuthController
+   → AuthService 验证密码 → JwtUtils 生成 Token → 返回给前端
+   → 前端将 Token 保存到 localStorage
+
+2. 数据请求流程：
+   前端页面 → api.js → request.js（自动附加 Token）
+   → HTTP 请求 → Vite 代理转发到 localhost:8088
+   → 后端 JwtAuthenticationFilter 验证 Token
+   → Controller → Service → Mapper → MySQL
+   → 返回 Result.success(data) → 前端展示
+
+3. 代理配置：
+   开发模式：Vite 代理 /api → http://localhost:8088
+   生产模式：Nginx 代理 /api → http://wms-backend:8088
+
+
+========================================================================
+六、数据库表设计
+========================================================================
+
+系统共包含 11 张表，分为系统表和业务表两类：
+
+【系统表】
+  sys_user           ——  用户表（用户名、密码、角色、状态）
+  sys_operation_log  ——  操作日志表（模块、操作、方法、参数、结果）
+
+【业务表 - 基础数据】
+  wms_warehouse      ——  仓库表（编码、名称、地址、面积）
+  wms_location       ——  库位表（仓库ID、编码、区域、货架/层/位、容量）
+  wms_product        ——  商品表（SKU编码、名称、类别、单价、条码）
+  wms_inventory      ——  库存表（仓库ID、库位ID、商品ID、批次、数量）
+
+【业务表 - 出入库】
+  wms_inbound_order       ——  入库单主表（单号、仓库、供应商、状态）
+  wms_inbound_order_item  ——  入库单明细（商品、批次、数量、库位）
+  wms_outbound_order      ——  出库单主表（单号、仓库、客户、状态）
+  wms_outbound_order_item ——  出库单明细（商品、数量、库位）
+
+【业务表 - 盘点】
+  wms_stock_check         ——  盘点单主表（单号、类型、状态）
+  wms_stock_check_item    ——  盘点明细（商品、系统数量、实盘数量、差异）
+
+表关系说明：
+  wms_location.warehouse_id     → wms_warehouse.id（库位属于仓库）
+  wms_inventory.warehouse_id    → wms_warehouse.id
+  wms_inventory.location_id     → wms_location.id
+  wms_inventory.product_id      → wms_product.id
+  wms_inbound_order.warehouse_id → wms_warehouse.id
+  wms_inbound_order_item.order_id → wms_inbound_order.id
+  wms_outbound_order.warehouse_id → wms_warehouse.id
+  wms_outbound_order_item.order_id → wms_outbound_order.id
+  wms_stock_check.warehouse_id  → wms_warehouse.id
+  wms_stock_check_item.check_id → wms_stock_check.id
+
+所有表公共字段：
+  id           —— 自增主键
+  create_time  —— 创建时间（自动填充）
+  update_time  —— 更新时间（自动更新）
+  deleted      —— 逻辑删除标记（0-正常 1-已删除）
+
+
+========================================================================
+七、Hadoop 大数据集成说明
+========================================================================
+
+本系统集成了 Hadoop 生态的三大组件：
+
+1. HDFS（Hadoop 分布式文件系统）
+   用途：归档历史数据（入库单/出库单的历史记录）
+   实现：HdfsArchiveService.java
+   原理：将过期的业务数据序列化为 JSON 文件写入 HDFS
+
+2. HBase（分布式列式数据库）
+   用途：存储实时库存快照和操作流水
+   实现：HBaseInventoryService.java, HBaseFlowService.java
+   表结构：
+     - wms:inventory（行键: warehouseId_productId，列族: info）
+     - wms:flow（行键: timestamp_type_orderId，列族: info）
+
+3. Kafka（消息队列）
+   用途：异步事件处理
+   实现：KafkaProducerService.java, KafkaConsumerService.java
+   Topics：
+     - warehouse-inbound      入库事件
+     - warehouse-outbound     出库事件
+     - warehouse-inventory    库存变更
+     - warehouse-stockcheck   盘点事件
+     - warehouse-operation-log 操作日志
+
+容错机制：
+  所有 Hadoop 组件都有完善的容错处理。
+  即使 HDFS/HBase/Kafka 未启动或连接失败，核心的仓库管理功能（基于 MySQL）
+  仍然可以正常运行，不会报错或崩溃。
+
+
+========================================================================
+八、Docker 容器化说明
+========================================================================
+
+docker-compose.yml 定义了 8 个服务：
+
+  ┌──────────────┬──────────────────────────────────────────┐
+  │  服务名      │  说明                                     │
+  ├──────────────┼──────────────────────────────────────────┤
+  │  mysql       │  MySQL 8.0 数据库                         │
+  │  namenode    │  Hadoop NameNode（HDFS 主节点）           │
+  │  datanode1   │  Hadoop DataNode 1（HDFS 数据节点）       │
+  │  datanode2   │  Hadoop DataNode 2（HDFS 数据节点）       │
+  │  hbase       │  HBase（含内嵌 ZooKeeper）               │
+  │  kafka       │  Kafka（KRaft 模式，无需独立 ZooKeeper）  │
+  │  backend     │  Spring Boot 后端                         │
+  │  frontend    │  Nginx 托管前端                           │
+  └──────────────┴──────────────────────────────────────────┘
+
+后端 Dockerfile（多阶段构建）：
+  阶段1：使用 Maven 编译 Java 项目，生成 JAR 包
+  阶段2：使用 JRE 运行 JAR 包
+
+前端 Dockerfile（多阶段构建）：
+  阶段1：使用 Node.js 编译 React 项目，生成静态文件
+  阶段2：使用 Nginx 托管静态文件，并配置反向代理
+
+
+========================================================================
+九、API 接口列表
+========================================================================
+
+以下是系统所有 API 接口的完整列表：
+
+认证模块：
+  POST   /api/auth/login               登录
+  GET    /api/auth/info                 获取用户信息
+
+数据驾驶舱：
+  GET    /api/dashboard/overview        总览统计数据
+  GET    /api/dashboard/trend           出入库趋势
+  GET    /api/dashboard/category        库存分类统计
+  GET    /api/dashboard/alerts          库存预警
+
+入库管理：
+  GET    /api/inbound/page              入库单分页列表
+  GET    /api/inbound/{id}              入库单详情
+  POST   /api/inbound                   新建入库单
+  PUT    /api/inbound/{id}/approve      审核入库单
+  PUT    /api/inbound/{id}/receive      收货确认
+  PUT    /api/inbound/{id}/cancel       取消入库单
+
+出库管理：
+  GET    /api/outbound/page             出库单分页列表
+  GET    /api/outbound/{id}             出库单详情
+  POST   /api/outbound                  新建出库单
+  PUT    /api/outbound/{id}/approve     审核出库单
+  PUT    /api/outbound/{id}/pick        拣货确认
+  PUT    /api/outbound/{id}/cancel      取消出库单
+
+库存管理：
+  GET    /api/inventory/page            库存分页列表
+  GET    /api/inventory/alerts          库存预警
+  GET    /api/inventory/summary         库存汇总
+
+盘点管理：
+  GET    /api/stockcheck/page           盘点单分页列表
+  GET    /api/stockcheck/{id}           盘点单详情
+  POST   /api/stockcheck                新建盘点单
+  PUT    /api/stockcheck/{id}/submit    提交盘点结果
+  PUT    /api/stockcheck/{id}/approve   审核盘点单
+
+商品管理：
+  GET    /api/product/page              商品分页列表
+  GET    /api/product/list              商品列表（全部）
+  GET    /api/product/{id}              商品详情
+  POST   /api/product                   新建商品
+  PUT    /api/product/{id}              修改商品
+  DELETE /api/product/{id}              删除商品
+
+仓库管理：
+  GET    /api/warehouse/page            仓库分页列表
+  GET    /api/warehouse/list            仓库列表（全部）
+  GET    /api/warehouse/{id}            仓库详情
+  POST   /api/warehouse                 新建仓库
+  PUT    /api/warehouse/{id}            修改仓库
+  DELETE /api/warehouse/{id}            删除仓库
+  GET    /api/warehouse/{id}/locations  仓库库位列表
+
+用户管理：
+  GET    /api/user/page                 用户分页列表
+  POST   /api/user                      新建用户
+  PUT    /api/user/{id}                 修改用户
+  DELETE /api/user/{id}                 删除用户
+  PUT    /api/user/{id}/reset-password  重置密码
+  PUT    /api/user/{id}/status          修改状态
+
+Hadoop 大数据：
+  GET    /api/hadoop/status             集群状态
+  GET    /api/hadoop/hbase/inventory    HBase 实时库存
+  GET    /api/hadoop/hbase/flows        HBase 操作流水
+  POST   /api/hadoop/hdfs/archive       HDFS 数据归档
+
+报表：
+  GET    /api/report/inventory-summary  库存汇总报表
+  GET    /api/report/inbound-stats      入库统计
+  GET    /api/report/outbound-stats     出库统计
+
+
+========================================================================
+                        代码说明文档 完
+========================================================================
