@@ -22,3 +22,12 @@ Thumbs.db
 
 # Logs
 *.log
+
+*.docx
+*.doc
+*.pdf
+*.pptx
+*.ppt
+*.wps
+*.xlsx
+*.xls
